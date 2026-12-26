@@ -1,10 +1,10 @@
 /// External merge sort with a fixed memory buffer and sorted run files on disk.
 ///
 /// A record is a 24-byte key and a byte payload. Keys are compared as unsigned bytes from first
-/// to last. Bytes 0..16 are the record identity: among all records with the same identity,
-/// `merge` delivers only the one with the smallest full key and counts the rest as duplicates.
-/// Put an arrival number in bytes 16..24, big-endian, so an earlier arrival has a smaller key
-/// and wins over a later one.
+/// to last. The first `identity` key bytes (16 by default, 0 to 24) are the record identity: among
+/// all records with the same identity, `merge` delivers only the one with the smallest full key and
+/// counts the rest as duplicates. With the default, put an arrival number in bytes 16..24,
+/// big-endian, so an earlier arrival has a smaller key and wins over a later one.
 namespace bloody.sorter
 
 /// State for one external sort, from `Sorter.new` through `Sorter.add` to `Sorter.merge`.
@@ -17,6 +17,7 @@ pub linear struct Sorter {
     priv max_bytes: u64
     priv max_recs: u64
     priv limit: u64
+    priv identity: u64
 }
 /// One record held in memory: its 24-byte key as three big-endian words (`hi`, then `mid`, then
 /// `lo`), so keys compare as numbers and are read from bytes once, and where its payload is in
@@ -35,6 +36,15 @@ priv fn order(a: Rec, b: Rec) -> std.Ordering {
     if a.hi != b.hi { return a.hi.cmp(b.hi) }
     if a.mid != b.mid { return a.mid.cmp(b.mid) }
     a.lo.cmp(b.lo)
+}
+
+/// Whether two keys agree on their first `n` bytes. Zero bytes never agree, so `n == 0` keeps every record.
+priv fn same_prefix(a: [u8], b: [u8], n: u64) -> bool {
+    if n == 0 { return false }
+    for i in 0..n {
+        if a[i] != b[i] { return false }
+    }
+    true
 }
 
 priv fn key_of(r: Rec) -> [u8; 24] {
@@ -63,6 +73,11 @@ priv struct Head {
 
 /// Creates an empty sorter.
 ///
+/// `identity` is how many leading key bytes make up the identity, so `merge` keeps only the first
+/// record of each run of keys that agree on them. The default is 16. 0 means nothing is a
+/// duplicate and every record is delivered. Values above 24 act as 24: only identical keys are
+/// duplicates.
+///
 /// `dir` is where run files `<tag>.run0`, `<tag>.run1`, ... are written when a spill is needed;
 /// it must already exist and is not created. The run number starts at 0 for every sorter. A spill
 /// opens its file with truncate, so an existing file with that name is overwritten; existing
@@ -76,8 +91,9 @@ priv struct Head {
 /// 4294967295 - 24; `add` spills before that limit would be passed, even when `max_bytes` is
 /// larger. A single payload longer than that limit cannot be stored: `add` stops with a failure
 /// message naming bloody-sorter, the payload length and the limit.
-pub fn Sorter.new(dir: str, tag: str, max_bytes: u64, max_recs: u64) -> Sorter {
-    Sorter { dir: dir.clone(), tag: tag.clone(), buf: std.bytes.Bytes.new(), recs: [], runs: [], max_bytes, max_recs, limit: 4294967295 - 24 }
+pub fn Sorter.new(dir: str, tag: str, max_bytes: u64, max_recs: u64, identity: u64 = 16) -> Sorter {
+    let n = if identity > 24 { 24 } else { identity }
+    Sorter { dir: dir.clone(), tag: tag.clone(), buf: std.bytes.Bytes.new(), recs: [], runs: [], max_bytes, max_recs, limit: 4294967295 - 24, identity: n }
 }
 /// Makes room for input of about this size at once, within the limits: a buffer that grows copies itself, and
 /// holds the old and the new while it does. Pages that are never written cost nothing.
@@ -88,9 +104,9 @@ pub fn Sorter.expect(mut s: Sorter, bytes: u64, recs: u64) {
 }
 /// Adds one record.
 ///
-/// The key is compared as 24 unsigned bytes: the first 16 are its identity and the last 8 decide
-/// which record wins among the same identity. Before adding, if at least one record is buffered
-/// and the buffer holds `max_recs` records, adding this payload would push buffered payload bytes
+/// The key is compared as 24 unsigned bytes. Its first `identity` bytes (see `Sorter.new`) are its
+/// identity, and the bytes after them decide which record wins among the same identity.
+/// Before adding, if at least one record is buffered and the buffer holds `max_recs` records, adding this payload would push buffered payload bytes
 /// over `max_bytes`, or its offset plus payload length would pass the offset limit described in
 /// `Sorter.new`, the buffer is spilled first. One record is always accepted before the first
 /// spill, and a single payload larger than `max_bytes` is kept whole if it fits the offset limit.
@@ -148,19 +164,19 @@ priv fn write_run(fd: std.os.Fd, recs: [Rec], buf: [u8]) needs { std.sys.Fs } fa
     std.sys.Fs.write_all(fd, out.view_of())?
 }
 
-/// Calls `each(key, payload)` in key order, once per identity (first 16 bytes). For each
-/// identity it keeps the record with the smallest full key and returns how many records were
-/// dropped as duplicates. Consumes the sorter and deletes the run files it recorded, also when
-/// `each` or another step fails; a crash before cleanup leaves them. If nothing spilled, sorts the
+/// Calls `each(key, payload)` in key order, once per identity (the first `identity` key bytes,
+/// see `Sorter.new`). For each identity it keeps the record with the smallest full key and returns
+/// how many records were dropped as duplicates. With identity 0 nothing is dropped. Consumes the
+/// sorter and deletes the run files it recorded, also when `each` or another step fails; a crash before cleanup leaves them. If nothing spilled, sorts the
 /// records in memory and does not touch `dir`. Fails if a run file is cut short or corrupt.
 pub fn Sorter.merge<E>(move s: Sorter, each: ([u8], [u8]) -> () fails E) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, E } {
     // Nothing spilled: everything is still in memory, so no run is written and read back.
     if s.runs.len() == 0 {
-        let Sorter { buf, recs, .. } = move s
-        return drain<E>(move recs, buf.view_of(), each)?
+        let Sorter { buf, recs, identity, .. } = move s
+        return drain<E>(move recs, buf.view_of(), identity, each)?
     }
     let flushed = try spill(mut s)
-    let Sorter { runs, .. } = move s
+    let Sorter { runs, identity, .. } = move s
     defer remove_all(runs)?
     flushed?
     let heads: Vec<Head> = []
@@ -177,13 +193,13 @@ pub fn Sorter.merge<E>(move s: Sorter, each: ([u8], [u8]) -> () fails E) -> u64 
     }
     let dups: u64 = 0
     let have_last = false
-    let last = [0u8; 16]
+    let last = [0u8; 24]
     while heap.len() > 0 {
         let top = heap[0]
-        let fresh = !have_last || !same_id(heads[top].key, last)
+        let fresh = !have_last || !same_prefix(heads[top].key, last, identity)
         if fresh {
             each(heads[top].key, heads[top].pay.view_of())?
-            for i in 0..16 { last[i] = heads[top].key[i] }
+            for i in 0..24 { last[i] = heads[top].key[i] }
             have_last = true
         } else {
             dups += 1
@@ -203,12 +219,11 @@ pub fn Sorter.merge<E>(move s: Sorter, each: ([u8], [u8]) -> () fails E) -> u64 
 }
 
 /// `merge` for records that are all in memory.
-priv fn drain<E>(move recs: Vec<Rec>, buf: [u8], each: ([u8], [u8]) -> () fails E) -> u64 fails { E } {
+priv fn drain<E>(move recs: Vec<Rec>, buf: [u8], identity: u64, each: ([u8], [u8]) -> () fails E) -> u64 fails { E } {
     recs.sort_by { a, b => order(a, b) }
     let dups: u64 = 0
     for i in 0..recs.len() {
-        // The identity is the first 16 bytes.
-        if i > 0 && recs[i].hi == recs[i - 1].hi && recs[i].mid == recs[i - 1].mid {
+        if i > 0 && same_prefix(key_of(recs[i]), key_of(recs[i - 1]), identity) {
             dups += 1
         } else {
             let from = recs[i].off.to_u64()
@@ -263,13 +278,6 @@ priv fn sift_down(heads: [Head], mut heap: Vec<u64>, at: u64) {
         heap[c] = t
         pos = c
     }
-}
-
-priv fn same_id(a: [u8], b: [u8]) -> bool {
-    for i in 0..16 {
-        if a[i] != b[i] { return false }
-    }
-    true
 }
 
 /// Reads the next record of the run into `h`, or marks the run finished after its end marker.

@@ -1,13 +1,14 @@
 # bloody-sorter
 
-External merge sort for fixed 24-byte keys and byte payloads, written in Blood 0.0.23 with no C. Records are buffered in memory; when the buffer fills, sorted runs are written to a folder, and a final merge returns the records in key order. The repository's `example/` package runs the example below; `tools/check.sh` checks and tests the library, builds the example, runs it, and compares its output with `example/expected.txt`.
+External merge sort for 24-byte keys and byte payloads, written in Blood 0.0.23 with no C. Records are buffered in memory; when the buffer fills, sorted runs are written to a folder, and a final merge returns the records in key order. The repository's `example/` package runs the example below; `tools/check.sh` checks and tests the library, builds the example, runs it, and compares its output with `example/expected.txt`.
 
 ## Key rules
 
 Each record is a 24-byte key plus a payload of raw bytes. Keys are compared as unsigned bytes from first to last.
 
-- Bytes 0..16 are the record identity. Among all records with the same first 16 bytes, `Sorter.merge` delivers only the first one in key order and counts the rest as duplicates dropped.
-- Bytes 16..24 decide which record with the same identity wins. Put an arrival number there, big-endian, so the smallest number — the first record written — has the smallest key and wins. If the last 8 bytes also match, only one of the identical keys is delivered.
+- The first `identity` bytes are the record identity. `identity` is the last argument of `Sorter.new` and defaults to 16. Among all records with the same first `identity` bytes, `Sorter.merge` delivers only the first one in key order and counts the rest as duplicates dropped.
+- `identity` 0 keeps every record: nothing is a duplicate. `identity` 24 makes only identical keys duplicates. Values above 24 act as 24.
+- The bytes after the identity decide which record with the same identity wins. With the default of 16, put an arrival number in bytes 16..24, big-endian, so the smallest number — the first record written — has the smallest key and wins. If the whole key matches, only one of the identical keys is delivered.
 - The payload is not part of the key and can be any bytes.
 
 ## What it can and cannot do
@@ -16,7 +17,7 @@ It can:
 
 - Sort records through a bounded buffer, spilling sorted `<tag>.run0`, `<tag>.run1`, ... files into a folder and streaming each run in chunks during one final merge.
 - Sort entirely in memory when nothing spills; in that case it writes no files and does not need the folder to exist.
-- Deduplicate by the first 16 key bytes while merging, passing each kept full key and payload to a callback and returning the number of duplicates dropped.
+- Deduplicate by the first `identity` key bytes (16 by default, 0 keeps all) while merging, passing each kept full key and payload to a callback and returning the number of duplicates dropped. In memory and after spilling, the same records are kept.
 - Merge many runs with a binary heap of run heads, so each record costs about log2(runs) key comparisons rather than one per run. Ties between equal keys go to the lower run number, so the earlier run's record wins.
 - Preallocate with `Sorter.expect` up to the configured limits, capped so a buffer reservation never exceeds the offset limit.
 - Spill before a buffered record's offset plus payload length could pass the 32-bit run format's limit, and refuse a single payload longer than that limit with a failure message naming bloody-sorter, the payload length and the limit.

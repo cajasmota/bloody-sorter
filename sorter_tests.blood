@@ -27,28 +27,28 @@ priv fn payload_of(i: u64) -> Vec<u8> {
     p
 }
 
-/// One output entry: the 16 identity bytes, then the payload.
+/// One output entry: the 24-byte key, then the payload.
 priv fn entry(k: [u8], p: [u8]) -> Vec<u8> {
     let e: Vec<u8> = []
-    for j in 0..16 { e.push(k[j]) }
+    for j in 0..24 { e.push(k[j]) }
     for j in 0..p.len() { e.push(p[j]) }
     e
 }
 
 /// The in-memory answer for the records given in arrival order: sort them all, keep the first of
-/// each identity, and count the rest.
-priv fn reference(move recs: Vec<Item>) -> (Vec<Vec<u8>>, u64) {
+/// each identity (the first `identity` key bytes; 0 keeps all), and count the rest.
+priv fn reference(move recs: Vec<Item>, identity: u64) -> (Vec<Vec<u8>>, u64) {
     let items = recs
     items.sort_by { a, b => std.slice.cmp(a.key, b.key) }
     let out: Vec<Vec<u8>> = []
     let dups: u64 = 0
     let have = false
-    let last = [0u8; 16]
+    let last = [0u8; 24]
     for it in items {
-        let same = have && (std.slice.cmp(it.key[0..16], last[0..16]) is .Equal)
+        let same = have && identity > 0 && (std.slice.cmp(it.key[0..identity], last[0..identity]) is .Equal)
         if !same {
             out.push(entry(it.key, it.pay.view_of()))
-            for j in 0..16 { last[j] = it.key[j] }
+            for j in 0..24 { last[j] = it.key[j] }
             have = true
         } else {
             dups += 1
@@ -82,7 +82,7 @@ test "10,000 records through a 4 KB buffer match an in-memory sort" {
         let got: Vec<Vec<u8>> = []
         let dups = Sorter.merge<std.sys.IoError>(s, { k, p => got.push(entry(k, p)) })?
         fed?
-        let (want, want_dups) = reference(items_of(10000, 99999))
+        let (want, want_dups) = reference(items_of(10000, 99999), 16)
         assert dups == want_dups && dups == 7000
         assert got.len() == 3000
         assert got == want
@@ -115,9 +115,9 @@ test "first writer wins across runs" {
         assert dups == 1
         assert got.len() == 5000
         let want: Vec<u8> = b"first writer"
-        assert got.contains(entry(shared, want.view_of()))
+        assert got.contains(entry(key_of_id(shared, 0), want.view_of()))
         let lost: Vec<u8> = b"second writer"
-        assert !got.contains(entry(shared, lost.view_of()))
+        assert !got.contains(entry(key_of_id(shared, 0), lost.view_of()))
     }
 }
 
@@ -144,10 +144,10 @@ test "one payload larger than the buffer is kept whole" {
         let got: Vec<Vec<u8>> = []
         let dups = Sorter.merge<std.sys.IoError>(s, { k, p => got.push(entry(k, p)) })?
         fed?
-        let (want, _) = reference(items_of(20, 10))
+        let (want, _) = reference(items_of(20, 10), 16)
         assert dups == 0 && got.len() == 20
         assert got == want
-        let big = got.filter { e => e.len() == 16 + 10000 }
+        let big = got.filter { e => e.len() == 24 + 10000 }
         assert big.len() == 1
     }
 }
@@ -228,7 +228,7 @@ test "payloads around the offset limit spill at the border and match the referen
         a3?
         a4?
         let dups = merged?
-        let (want, want_dups) = reference(sized_items([100, 0, 1, 99, 0]))
+        let (want, want_dups) = reference(sized_items([100, 0, 1, 99, 0]), 16)
         assert after_exact == 0 && after_empty == 0
         assert after_one_more == 1 && after_exact_again == 1 && after_empty_again == 1
         assert dups == want_dups && got == want
@@ -280,7 +280,7 @@ test "many runs match the in-memory reference, and an equal key in a later run i
         let got: Vec<Vec<u8>> = []
         let dups = Sorter.merge<std.sys.IoError>(s, { k, p => got.push(entry(k, p)) })?
         fed?
-        let (want, want_dups) = reference(items_of(10000, 99999))
+        let (want, want_dups) = reference(items_of(10000, 99999), 16)
         assert runs >= 50
         assert dups == want_dups + 1
         assert got == want
@@ -297,8 +297,63 @@ test "a sorter that never spills merges in memory and matches the reference" {
         let got: Vec<Vec<u8>> = []
         let dups = Sorter.merge<std.sys.IoError>(s, { k, p => got.push(entry(k, p)) })?
         fed?
-        let (want, want_dups) = reference(items_of(50, 99999))
+        let (want, want_dups) = reference(items_of(50, 99999), 16)
         assert dups == want_dups && got == want
         assert std.sys.Fs.list(dir)?.len() == 0
+    }
+}
+
+/// 2,000 records whose keys repeat: byte 7 has 7 values, byte 15 has 11 and byte 23 has 13, so
+/// there are 7 first-8-byte groups, 77 first-16-byte groups and 1,001 distinct full keys. Payloads
+/// depend only on the key, so records with the same full key carry the same payload.
+priv fn mixed_items(n: u64) -> Vec<Item> {
+    let recs: Vec<Item> = []
+    for i in 0..n {
+        let a = i % 7
+        let b = (i * 3) % 11
+        let c = i % 13
+        let k: [u8; 24] = [0u8; 24]
+        k[7] = a.to_u8()
+        k[15] = b.to_u8()
+        k[23] = c.to_u8()
+        let v = ((a * 11 + b * 5 + c) % 256).to_u8()
+        let pay: Vec<u8> = []
+        for j in 0..(1 + (a + b + c) % 9) { pay.push(v) }
+        recs.push(Item { key: k, pay })
+    }
+    recs
+}
+
+/// Merges `mixed_items(2000)` with the given identity and buffer size. Returns the delivered
+/// entries, the duplicates dropped, and whether anything spilled.
+priv fn merge_mixed(dir: str, identity: u64, max_recs: u64) -> (Vec<Vec<u8>>, u64, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = Sorter.new(dir, "mixed", 18446744073709551615, max_recs, identity)
+    let fed = try feed(mut s, mixed_items(2000))
+    let spilled = s.runs.len() > 0
+    let got: Vec<Vec<u8>> = []
+    let merged = try Sorter.merge<std.sys.IoError>(s, { k, p => got.push(entry(k, p)) })
+    fed?
+    let dups = merged?
+    (got, dups, spilled)
+}
+
+test "identity 0, 8, 16 and 24, and above 24, spilled or not, match the in-memory reference" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("sorter")?
+        defer std.test.TempDir.close(move t)?
+        let dir = std.test.TempDir.path(t)
+        for id in [0u64, 8, 16, 24, 40] {
+            // Identities above 24 act as 24.
+            let (want, want_dups) = reference(mixed_items(2000), if id > 24 { 24 } else { id })
+            let (got, dups, spilled) = merge_mixed(dir, id, 100)?
+            assert spilled
+            assert dups == want_dups && got == want
+            let (got_mem, dups_mem, spilled_mem) = merge_mixed(dir, id, 1000000)?
+            assert !spilled_mem
+            assert dups_mem == want_dups && got_mem == want
+            if id == 0 { assert got.len() == 2000 && dups == 0 }
+            if id == 24 { assert got.len() == 1001 }
+            assert std.sys.Fs.list(dir)?.len() == 0
+        }
     }
 }
