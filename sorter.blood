@@ -165,26 +165,39 @@ pub fn Sorter.merge<E>(move s: Sorter, each: ([u8], [u8]) -> () fails E) -> u64 
     flushed?
     let heads: Vec<Head> = []
     for p in runs { heads.push(new_head(p)) }
-    for h in mut heads { advance(mut h)? }
+    // The live heads as a binary min-heap of run numbers: the root is the head with the smallest key.
+    let heap: Vec<u64> = []
+    for i in 0..heads.len() {
+        advance(mut heads[i])?
+        if heads[i].live {
+            heap.push(i)
+            let at = heap.len() - 1
+            sift_up(heads, mut heap, at)
+        }
+    }
     let dups: u64 = 0
     let have_last = false
     let last = [0u8; 16]
-    let best = least(heads)
-    while best < heads.len() {
-        let fresh = !have_last || !same_id(heads[best].key, last)
+    while heap.len() > 0 {
+        let top = heap[0]
+        let fresh = !have_last || !same_id(heads[top].key, last)
         if fresh {
-            each(heads[best].key, heads[best].pay.view_of())?
-            for i in 0..16 { last[i] = heads[best].key[i] }
+            each(heads[top].key, heads[top].pay.view_of())?
+            for i in 0..16 { last[i] = heads[top].key[i] }
             have_last = true
         } else {
             dups += 1
         }
-        let at_head: u64 = 0
-        for h in mut heads {
-            if at_head == best { advance(mut h)? }
-            at_head += 1
+        advance(mut heads[top])?
+        if heads[top].live {
+            sift_down(heads, mut heap, 0)
+        } else {
+            // The run is finished: its last entry takes the root's place and the heap shrinks.
+            let end = heap.len() - 1
+            heap[0] = heap[end]
+            heap.truncate(end)
+            sift_down(heads, mut heap, 0)
         }
-        best = least(heads)
     }
     dups
 }
@@ -216,15 +229,40 @@ priv fn new_head(path: str) -> Head {
     Head { path: path.clone(), at: 0, buf: std.bytes.Bytes.new(), pos: 0, count: 0, live: true, key: [0u8; 24], pay: std.bytes.Bytes.new() }
 }
 
-/// Index of the live head with the smallest key, or `heads.len()` when none is live.
-priv fn least(heads: [Head]) -> u64 {
-    let best: u64 = heads.len()
-    for i in 0..heads.len() {
-        if heads[i].live {
-            if best == heads.len() || (std.slice.cmp(heads[i].key, heads[best].key) is .Less) { best = i }
-        }
+/// Whether head `a` comes before head `b` in the merge: the smaller key first, then the lower run number.
+priv fn before(heads: [Head], a: u64, b: u64) -> bool {
+    let c = std.slice.cmp(heads[a].key, heads[b].key)
+    if c is .Less { return true }
+    if c is .Greater { return false }
+    a < b
+}
+
+/// Moves the heap entry at `at` up while it comes before its parent.
+priv fn sift_up(heads: [Head], mut heap: Vec<u64>, at: u64) {
+    let pos = at
+    while pos > 0 {
+        let parent = (pos - 1) / 2
+        if !before(heads, heap[pos], heap[parent]) { return }
+        let t = heap[pos]
+        heap[pos] = heap[parent]
+        heap[parent] = t
+        pos = parent
     }
-    best
+}
+
+/// Moves the heap entry at `at` down while a child comes before it.
+priv fn sift_down(heads: [Head], mut heap: Vec<u64>, at: u64) {
+    let n = heap.len()
+    let pos = at
+    while 2 * pos + 1 < n {
+        let c = 2 * pos + 1
+        if c + 1 < n && before(heads, heap[c + 1], heap[c]) { c = c + 1 }
+        if !before(heads, heap[c], heap[pos]) { return }
+        let t = heap[pos]
+        heap[pos] = heap[c]
+        heap[c] = t
+        pos = c
+    }
 }
 
 priv fn same_id(a: [u8], b: [u8]) -> bool {

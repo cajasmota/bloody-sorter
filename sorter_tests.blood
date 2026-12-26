@@ -263,3 +263,42 @@ test "a payload longer than the offset limit is refused with a message" {
         assert got.contains(entry(key0, small.view_of()))
     }
 }
+
+test "many runs match the in-memory reference, and an equal key in a later run is dropped" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("sorter")?
+        defer std.test.TempDir.close(move t)?
+        let dir = std.test.TempDir.path(t)
+        // 100 records per run: about 100 runs for 10,000 records.
+        let s = Sorter.new(dir, "many", 18446744073709551615, 100)
+        let recs = items_of(10000, 99999)
+        // A copy of record 0's full key comes last, so its run is later and record 0's payload must win.
+        let late: Vec<u8> = b"late copy"
+        recs.push(Item { key: recs[0].key, pay: late })
+        let fed = try feed(mut s, recs)
+        let runs = s.runs.len()
+        let got: Vec<Vec<u8>> = []
+        let dups = Sorter.merge<std.sys.IoError>(s, { k, p => got.push(entry(k, p)) })?
+        fed?
+        let (want, want_dups) = reference(items_of(10000, 99999))
+        assert runs >= 50
+        assert dups == want_dups + 1
+        assert got == want
+    }
+}
+
+test "a sorter that never spills merges in memory and matches the reference" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("sorter")?
+        defer std.test.TempDir.close(move t)?
+        let dir = std.test.TempDir.path(t)
+        let s = Sorter.new(dir, "single", 4096, 1000)
+        let fed = try feed(mut s, items_of(50, 99999))
+        let got: Vec<Vec<u8>> = []
+        let dups = Sorter.merge<std.sys.IoError>(s, { k, p => got.push(entry(k, p)) })?
+        fed?
+        let (want, want_dups) = reference(items_of(50, 99999))
+        assert dups == want_dups && got == want
+        assert std.sys.Fs.list(dir)?.len() == 0
+    }
+}
