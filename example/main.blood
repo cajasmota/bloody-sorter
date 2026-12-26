@@ -11,7 +11,7 @@ priv fn key_of(id: str, arrival: u64) -> [u8; 24] {
     key
 }
 
-/// Feeds five records in arrival order, keeping the sorter usable if an add fails.
+/// Feeds five records in arrival order; if an add fails, `main` still merges what was fed.
 priv fn add_records(mut s: bloody.sorter.Sorter) needs { std.sys.Fs } fails { std.sys.IoError } {
     s.add(key_of("account-00000001", 0), std.bytes.of_str("first writer"))?
     s.add(key_of("account-00000003", 1), std.bytes.of_str("charlie"))?

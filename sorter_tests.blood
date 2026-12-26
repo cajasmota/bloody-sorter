@@ -1,9 +1,8 @@
 namespace bloody.sorter
 
-/// One record: its sort key and payload, as the sorter receives them.
 priv struct Item { key: [u8; 24], pay: Vec<u8> }
 
-/// The sort key: 16 identity bytes, then the arrival number, big-endian, so that the first writer sorts first.
+/// Sort key: 16 identity bytes, then the arrival number big-endian, so the first writer sorts first.
 priv fn key_of_id(id: [u8; 16], seq: u64) -> [u8; 24] {
     let k: [u8; 24] = [0u8; 24]
     for i in 0..16 { k[i] = id[i] }
@@ -11,7 +10,6 @@ priv fn key_of_id(id: [u8; 16], seq: u64) -> [u8; 24] {
     k
 }
 
-/// Identity of record `i`: 10,000 records share 3,000 identities, so most identities repeat.
 priv fn id_of(i: u64) -> [u8; 16] {
     let v = (i * 7919) % 3000
     let o: [u8; 16] = [0u8; 16]
@@ -19,7 +17,6 @@ priv fn id_of(i: u64) -> [u8; 16] {
     o
 }
 
-/// Payload of record `i`: its arrival number, then filler, so payloads differ in length.
 priv fn payload_of(i: u64) -> Vec<u8> {
     let p: Vec<u8> = []
     p.push((i % 251).to_u8())
@@ -27,7 +24,6 @@ priv fn payload_of(i: u64) -> Vec<u8> {
     p
 }
 
-/// One output entry: the 24-byte key, then the payload.
 priv fn entry(k: [u8], p: [u8]) -> Vec<u8> {
     let e: Vec<u8> = []
     for j in 0..24 { e.push(k[j]) }
@@ -57,7 +53,6 @@ priv fn reference(move recs: Vec<Item>, identity: u64) -> (Vec<Vec<u8>>, u64) {
     (out, dups)
 }
 
-/// Records 0..n, where record `oversize_at` has a 10,000-byte payload.
 priv fn items_of(n: u64, oversize_at: u64) -> Vec<Item> {
     let recs: Vec<Item> = []
     for i in 0..n {
@@ -67,7 +62,7 @@ priv fn items_of(n: u64, oversize_at: u64) -> Vec<Item> {
     recs
 }
 
-/// Adds every record to `s`. Takes the sorter by `mut`, so the caller still consumes it on every path.
+/// Adds every record to `s`. On failure the caller still has to consume `s`.
 priv fn feed(mut s: Sorter, recs: Vec<Item>) needs { std.sys.Fs } fails { std.sys.IoError } {
     for it in recs { s.add(it.key, it.pay.view_of())? }
 }
@@ -96,7 +91,7 @@ test "first writer wins across runs" {
         let dir = std.test.TempDir.path(t)
         let shared = [9u8; 16]
         let recs: Vec<Item> = []
-        // The two writers of `shared` are thousands of records apart, so they land in different runs.
+        // The writers of `shared` are thousands of records apart, so they land in different runs.
         let first: Vec<u8> = b"first writer"
         let second: Vec<u8> = b"second writer"
         recs.push(Item { key: key_of_id(shared, 0), pay: first })
@@ -179,7 +174,7 @@ test "a cut-short run is an error, not the end of its data" {
         let dir = std.test.TempDir.path(t)
         let s = Sorter.new(dir, "cut", 4096, 1000000)
         let fed = try feed(mut s, items_of(3000, 99999))
-        // Cut the first run inside its first record: the bytes that remain are not a whole run.
+        // 40 bytes is inside the first record, so the run is not whole.
         let cut = try cut_file(std.path.join(dir, "cut.run0"), 40)
         let r = try Sorter.merge<std.sys.IoError>(s, { _k, _p => })
         fed?
@@ -189,7 +184,6 @@ test "a cut-short run is an error, not the end of its data" {
     }
 }
 
-/// Records with the given payload lengths, each a distinct identity in arrival order.
 priv fn sized_items(lengths: [u64]) -> Vec<Item> {
     let recs: Vec<Item> = []
     for i in 0..lengths.len() {
@@ -269,10 +263,9 @@ test "many runs match the in-memory reference, and an equal key in a later run i
         let t = std.test.TempDir.with_prefix("sorter")?
         defer std.test.TempDir.close(move t)?
         let dir = std.test.TempDir.path(t)
-        // 100 records per run: about 100 runs for 10,000 records.
         let s = Sorter.new(dir, "many", 18446744073709551615, 100)
         let recs = items_of(10000, 99999)
-        // A copy of record 0's full key comes last, so its run is later and record 0's payload must win.
+        // A late copy of record 0's key: record 0 must still win.
         let late: Vec<u8> = b"late copy"
         recs.push(Item { key: recs[0].key, pay: late })
         let fed = try feed(mut s, recs)
@@ -303,9 +296,8 @@ test "a sorter that never spills merges in memory and matches the reference" {
     }
 }
 
-/// 2,000 records whose keys repeat: byte 7 has 7 values, byte 15 has 11 and byte 23 has 13, so
-/// there are 7 first-8-byte groups, 77 first-16-byte groups and 1,001 distinct full keys. Payloads
-/// depend only on the key, so records with the same full key carry the same payload.
+/// 2,000 records with repeating keys: 7 first-8-byte groups, 77 first-16-byte groups and 1,001 distinct full keys.
+/// Payloads depend only on the key, so equal full keys carry equal payloads.
 priv fn mixed_items(n: u64) -> Vec<Item> {
     let recs: Vec<Item> = []
     for i in 0..n {

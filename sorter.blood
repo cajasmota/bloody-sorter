@@ -1,13 +1,9 @@
-/// External merge sort with a fixed memory buffer and sorted run files on disk.
-///
-/// A record is a 24-byte key and a byte payload. Keys are compared as unsigned bytes from first
-/// to last. The first `identity` key bytes (16 by default, 0 to 24) are the record identity: among
-/// all records with the same identity, `merge` delivers only the one with the smallest full key and
-/// counts the rest as duplicates. With the default, put an arrival number in bytes 16..24,
-/// big-endian, so an earlier arrival has a smaller key and wins over a later one.
+/// External merge sort in a fixed memory buffer, with sorted run files on disk.
+/// Duplicates: records with the same first `identity` key bytes (16 by default); `merge` keeps the smallest full key of each.
+/// Keys compare as unsigned bytes, so a big-endian arrival number in bytes 16..24 makes the first arrival win.
 namespace bloody.sorter
 
-/// State for one external sort, from `Sorter.new` through `Sorter.add` to `Sorter.merge`.
+/// One external sort: `Sorter.new`, then `add` for each record, then `merge`.
 pub linear struct Sorter {
     priv dir: str
     priv tag: str
@@ -19,9 +15,8 @@ pub linear struct Sorter {
     priv limit: u64
     priv identity: u64
 }
-/// One record held in memory: its 24-byte key as three big-endian words (`hi`, then `mid`, then
-/// `lo`), so keys compare as numbers and are read from bytes once, and where its payload is in
-/// the buffer (`off` bytes from the start, `len` bytes long).
+/// A buffered record: its key as three big-endian words, which compare as numbers,
+/// and its payload at byte `off` of the buffer, `len` bytes long.
 @derive(Copy)
 priv struct Rec { hi: u64, mid: u64, lo: u64, off: u32, len: u32 }
 
@@ -38,7 +33,7 @@ priv fn order(a: Rec, b: Rec) -> std.Ordering {
     a.lo.cmp(b.lo)
 }
 
-/// Whether two keys agree on their first `n` bytes. Zero bytes never agree, so `n == 0` keeps every record.
+/// Whether two keys agree on their first `n` bytes; with `n == 0` they never do, so every record is kept.
 priv fn same_prefix(a: [u8], b: [u8], n: u64) -> bool {
     if n == 0 { return false }
     for i in 0..n {
@@ -57,9 +52,6 @@ priv fn key_of(r: Rec) -> [u8; 24] {
     k
 }
 
-/// A run file is a sequence of records: a u32 length (24 + payload), the 24-byte key, the payload.
-/// A zero length ends it, and 8 bytes of record count follow, so a cut-short run is an error and
-/// never a quiet end of data.
 priv struct Head {
     path: str
     at: u64
@@ -71,48 +63,21 @@ priv struct Head {
     pay: std.bytes.Bytes
 }
 
-/// Creates an empty sorter.
-///
-/// `identity` is how many leading key bytes make up the identity, so `merge` keeps only the first
-/// record of each run of keys that agree on them. The default is 16. 0 means nothing is a
-/// duplicate and every record is delivered. Values above 24 act as 24: only identical keys are
-/// duplicates.
-///
-/// `dir` is where run files `<tag>.run0`, `<tag>.run1`, ... are written when a spill is needed;
-/// it must already exist and is not created. The run number starts at 0 for every sorter. A spill
-/// opens its file with truncate, so an existing file with that name is overwritten; existing
-/// files of the same tag at higher run numbers are neither read nor deleted. A crash leaves its
-/// run files behind; they are not recovered, and a new sorter with the same tag overwrites from
-/// `.run0` only when it spills.
-///
-/// `max_bytes` limits buffered payload bytes and `max_recs` limits buffered records. Buffered
-/// record offsets and payload lengths are stored as `u32`, and a run record adds 24 bytes to the
-/// payload length in a `u32`. A record's offset plus payload length is therefore capped at
-/// 4294967295 - 24; `add` spills before that limit would be passed, even when `max_bytes` is
-/// larger. A single payload longer than that limit cannot be stored: `add` stops with a failure
-/// message naming bloody-sorter, the payload length and the limit.
+/// Creates an empty sorter. `identity` leading key bytes are the identity: 0 keeps every record, and values above 24 act as 24.
+/// `dir` must already exist; spills write `<tag>.runN` there, truncating any file of that name.
 pub fn Sorter.new(dir: str, tag: str, max_bytes: u64, max_recs: u64, identity: u64 = 16) -> Sorter {
     let n = if identity > 24 { 24 } else { identity }
     Sorter { dir: dir.clone(), tag: tag.clone(), buf: std.bytes.Bytes.new(), recs: [], runs: [], max_bytes, max_recs, limit: 4294967295 - 24, identity: n }
 }
-/// Makes room for input of about this size at once, within the limits: a buffer that grows copies itself, and
-/// holds the old and the new while it does. Pages that are never written cost nothing.
+/// Reserves room for about `bytes` and `recs` up front, capped at the limits. A buffer that grows later copies itself,
+/// so the old and the new are held at once.
 pub fn Sorter.expect(mut s: Sorter, bytes: u64, recs: u64) {
     let cap = if bytes < s.max_bytes { bytes } else { s.max_bytes }
     s.buf = std.bytes.Bytes.with_capacity(if cap < s.limit { cap } else { s.limit })
     s.recs = Vec.with_capacity(if recs < s.max_recs { recs } else { s.max_recs })
 }
-/// Adds one record.
-///
-/// The key is compared as 24 unsigned bytes. Its first `identity` bytes (see `Sorter.new`) are its
-/// identity, and the bytes after them decide which record wins among the same identity.
-/// Before adding, if at least one record is buffered and the buffer holds `max_recs` records, adding this payload would push buffered payload bytes
-/// over `max_bytes`, or its offset plus payload length would pass the offset limit described in
-/// `Sorter.new`, the buffer is spilled first. One record is always accepted before the first
-/// spill, and a single payload larger than `max_bytes` is kept whole if it fits the offset limit.
-/// A payload longer than the offset limit is not stored: it stops with a failure message naming
-/// bloody-sorter, the payload length and the limit. Fails if a spill cannot create or write its
-/// run file.
+/// Adds one record. Its first `identity` key bytes are its identity; the bytes after them decide which record wins among equal identities.
+/// Spills first if the buffer holds `max_recs` records, or would pass `max_bytes` or the offset limit (offset plus payload, at most 4294967271), unless it is empty. A payload over that limit fails.
 pub fn Sorter.add(mut s: Sorter, key: [u8; 24], payload: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     if payload.len() > s.limit {
         fail std.sys.IoError {
@@ -128,12 +93,11 @@ pub fn Sorter.add(mut s: Sorter, key: [u8; 24], payload: [u8]) needs { std.sys.F
     s.buf.push_bytes(payload)
 }
 
-/// Sorts what is held and writes it as one run file, then empties the buffer.
 priv fn spill(mut s: Sorter) needs { std.sys.Fs } fails { std.sys.IoError } {
     if s.recs.len() == 0 { return }
     s.recs.sort_by { a, b => order(a, b) }
     let path = std.path.join(s.dir, "${s.tag}.run${s.runs.len()}")
-    // Recorded before anything is written, so the merge deletes it even if the write fails.
+    // Recorded first, so `merge` deletes the file even if the write fails.
     s.runs.push(path.clone())
     let fd = std.sys.Fs.open(path, .Truncate)?
     let written = try write_run(fd, s.recs, s.buf.view_of())
@@ -143,7 +107,7 @@ priv fn spill(mut s: Sorter) needs { std.sys.Fs } fails { std.sys.IoError } {
     s.buf.clear()
 }
 
-/// The records in key order, each as its length, key and payload, then the end marker.
+/// Run file: each record as a u32 length (24 + payload), the key, the payload; then a zero length and the u64 record count.
 priv fn write_run(fd: std.os.Fd, recs: [Rec], buf: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let out = std.bytes.Bytes.new()
     for r in recs {
@@ -164,13 +128,9 @@ priv fn write_run(fd: std.os.Fd, recs: [Rec], buf: [u8]) needs { std.sys.Fs } fa
     std.sys.Fs.write_all(fd, out.view_of())?
 }
 
-/// Calls `each(key, payload)` in key order, once per identity (the first `identity` key bytes,
-/// see `Sorter.new`). For each identity it keeps the record with the smallest full key and returns
-/// how many records were dropped as duplicates. With identity 0 nothing is dropped. Consumes the
-/// sorter and deletes the run files it recorded, also when `each` or another step fails; a crash before cleanup leaves them. If nothing spilled, sorts the
-/// records in memory and does not touch `dir`. Fails if a run file is cut short or corrupt.
+/// Calls `each(key, payload)` once per identity, in key order, with the smallest full key of that identity; returns how many records were dropped as duplicates.
+/// Consumes the sorter and deletes its run files even if `each` fails; a crash leaves them. Fails if a run is cut short or corrupt.
 pub fn Sorter.merge<E>(move s: Sorter, each: ([u8], [u8]) -> () fails E) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, E } {
-    // Nothing spilled: everything is still in memory, so no run is written and read back.
     if s.runs.len() == 0 {
         let Sorter { buf, recs, identity, .. } = move s
         return drain<E>(move recs, buf.view_of(), identity, each)?
@@ -181,7 +141,7 @@ pub fn Sorter.merge<E>(move s: Sorter, each: ([u8], [u8]) -> () fails E) -> u64 
     flushed?
     let heads: Vec<Head> = []
     for p in runs { heads.push(new_head(p)) }
-    // The live heads as a binary min-heap of run numbers: the root is the head with the smallest key.
+    // Min-heap of live run numbers by head key: the root holds the smallest key.
     let heap: Vec<u64> = []
     for i in 0..heads.len() {
         advance(mut heads[i])?
@@ -208,7 +168,6 @@ pub fn Sorter.merge<E>(move s: Sorter, each: ([u8], [u8]) -> () fails E) -> u64 
         if heads[top].live {
             sift_down(heads, mut heap, 0)
         } else {
-            // The run is finished: its last entry takes the root's place and the heap shrinks.
             let end = heap.len() - 1
             heap[0] = heap[end]
             heap.truncate(end)
@@ -218,7 +177,6 @@ pub fn Sorter.merge<E>(move s: Sorter, each: ([u8], [u8]) -> () fails E) -> u64 
     dups
 }
 
-/// `merge` for records that are all in memory.
 priv fn drain<E>(move recs: Vec<Rec>, buf: [u8], identity: u64, each: ([u8], [u8]) -> () fails E) -> u64 fails { E } {
     recs.sort_by { a, b => order(a, b) }
     let dups: u64 = 0
@@ -233,7 +191,6 @@ priv fn drain<E>(move recs: Vec<Rec>, buf: [u8], identity: u64, each: ([u8], [u8
     dups
 }
 
-/// Deletes each run file that is there. A run whose file was never created is skipped.
 priv fn remove_all(paths: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
     for p in paths {
         if std.sys.Fs.exists(p)? { std.sys.Fs.remove(p)? }
@@ -252,7 +209,6 @@ priv fn before(heads: [Head], a: u64, b: u64) -> bool {
     a < b
 }
 
-/// Moves the heap entry at `at` up while it comes before its parent.
 priv fn sift_up(heads: [Head], mut heap: Vec<u64>, at: u64) {
     let pos = at
     while pos > 0 {
@@ -265,7 +221,6 @@ priv fn sift_up(heads: [Head], mut heap: Vec<u64>, at: u64) {
     }
 }
 
-/// Moves the heap entry at `at` down while a child comes before it.
 priv fn sift_down(heads: [Head], mut heap: Vec<u64>, at: u64) {
     let n = heap.len()
     let pos = at
@@ -280,7 +235,6 @@ priv fn sift_down(heads: [Head], mut heap: Vec<u64>, at: u64) {
     }
 }
 
-/// Reads the next record of the run into `h`, or marks the run finished after its end marker.
 priv fn advance(mut h: Head) needs { std.sys.Fs } fails { std.sys.IoError } {
     if fill(mut h, 4)? < 4 { fail std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, path: h.path.clone() } }
     let n = le(h.buf.view_of(), h.pos, 4)
@@ -325,8 +279,7 @@ priv fn fill(mut h: Head, n: u64) -> u64 needs { std.sys.Fs } fails { std.sys.Io
     total
 }
 
-/// Appends up to `len` bytes of the file at `at` to `into`. Opens the file for this one read only,
-/// so no run holds a descriptor between reads.
+/// Appends up to `len` bytes of the file at `at` to `into`, opening the file for this one read so runs hold no descriptor.
 priv fn read_part(path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)

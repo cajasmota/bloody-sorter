@@ -14,7 +14,7 @@ priv fn mix(i: u64) -> u64 {
     z ^ (z >> 32)
 }
 
-/// Identity of record `i`: one of 700,000 values, so many identities repeat and the merge drops duplicates.
+/// Identity of record `i`: one of 700,000 values, so the merge drops duplicates.
 priv fn identity(i: u64) -> [u8; 16] {
     let n = mix(i) % 700000
     let w = mix(n)
@@ -26,7 +26,6 @@ priv fn identity(i: u64) -> [u8; 16] {
     id
 }
 
-/// Key of record `i`: its identity, then `i` big-endian as the arrival number.
 priv fn key_of(i: u64) -> [u8; 24] {
     let k = [0u8; 24]
     let id = identity(i)
@@ -35,7 +34,6 @@ priv fn key_of(i: u64) -> [u8; 24] {
     k
 }
 
-/// Payload of record `i`: 16 bytes from the generator.
 priv fn pay_of(i: u64) -> [u8; 16] {
     let p = [0u8; 16]
     let v = mix(i)
@@ -47,7 +45,6 @@ priv fn pay_of(i: u64) -> [u8; 16] {
     p
 }
 
-/// Adds records 0..n to `s`.
 priv fn feed(mut s: bloody.sorter.Sorter, n: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     for i in 0..n {
         s.add(key_of(i), pay_of(i))?
@@ -83,7 +80,7 @@ pub fn main() fails { std.sys.IoError } {
         let (ns4, d4) = measure(dir, 4)?
         let (ns64, d64) = measure(dir, 64)?
         let (ns512, d512) = measure(dir, 512)?
-        // The same records give the same winners however they are split into runs.
+        // Dropped counts must not depend on the run count.
         assert d4 == d64 && d64 == d512
         let out = "merge_ns_4=${ns4}\nmerge_ns_64=${ns64}\nmerge_ns_512=${ns512}\n"
         std.sys.Stdio.write_out(std.bytes.of_str(out))?
