@@ -188,3 +188,78 @@ test "a cut-short run is an error, not the end of its data" {
         assert std.sys.Fs.list(dir)?.len() == 0
     }
 }
+
+/// Records with the given payload lengths, each a distinct identity in arrival order.
+priv fn sized_items(lengths: [u64]) -> Vec<Item> {
+    let recs: Vec<Item> = []
+    for i in 0..lengths.len() {
+        let id = [0u8; 16]
+        id[15] = (i + 1).to_u8()
+        let pay: Vec<u8> = []
+        for j in 0..lengths[i] { pay.push(((i + j) % 256).to_u8()) }
+        recs.push(Item { key: key_of_id(id, i), pay })
+    }
+    recs
+}
+
+test "payloads around the offset limit spill at the border and match the reference" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("sorter")?
+        defer std.test.TempDir.close(move t)?
+        let dir = std.test.TempDir.path(t)
+        let recs = sized_items([100, 0, 1, 99, 0])
+        let s = Sorter.new(dir, "edge", 18446744073709551615, 1000000)
+        s.limit = 100
+        let a0 = try s.add(recs[0].key, recs[0].pay.view_of())
+        let after_exact = s.runs.len()
+        let a1 = try s.add(recs[1].key, recs[1].pay.view_of())
+        let after_empty = s.runs.len()
+        let a2 = try s.add(recs[2].key, recs[2].pay.view_of())
+        let after_one_more = s.runs.len()
+        let a3 = try s.add(recs[3].key, recs[3].pay.view_of())
+        let after_exact_again = s.runs.len()
+        let a4 = try s.add(recs[4].key, recs[4].pay.view_of())
+        let after_empty_again = s.runs.len()
+        let got: Vec<Vec<u8>> = []
+        let merged = try Sorter.merge<std.sys.IoError>(s, { k, p => got.push(entry(k, p)) })
+        a0?
+        a1?
+        a2?
+        a3?
+        a4?
+        let dups = merged?
+        let (want, want_dups) = reference(sized_items([100, 0, 1, 99, 0]))
+        assert after_exact == 0 && after_empty == 0
+        assert after_one_more == 1 && after_exact_again == 1 && after_empty_again == 1
+        assert dups == want_dups && got == want
+    }
+}
+
+test "a payload longer than the offset limit is refused with a message" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("sorter")?
+        defer std.test.TempDir.close(move t)?
+        let dir = std.test.TempDir.path(t)
+        let s = Sorter.new(dir, "long", 18446744073709551615, 1000000)
+        s.limit = 100
+        let key0 = key_of_id([1u8; 16], 0)
+        let key1 = key_of_id([2u8; 16], 1)
+        let small: Vec<u8> = [7u8].to_vec()
+        let long: Vec<u8> = []
+        for i in 0..101 { long.push((i % 256).to_u8()) }
+        let a0 = try s.add(key0, small.view_of())
+        let a1 = try s.add(key1, long.view_of())
+        let message = match a1 {
+            .Ok(_) => "unexpected success",
+            .Err(e) => "$e",
+        }
+        let got: Vec<Vec<u8>> = []
+        let merged = try Sorter.merge<std.sys.IoError>(s, { k, p => got.push(entry(k, p)) })
+        a0?
+        let dups = merged?
+        assert message.contains("bloody-sorter")
+        assert message.contains("101") && message.contains("100")
+        assert dups == 0 && got.len() == 1
+        assert got.contains(entry(key0, small.view_of()))
+    }
+}

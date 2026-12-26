@@ -16,12 +16,13 @@ pub linear struct Sorter {
     priv runs: Vec<str>
     priv max_bytes: u64
     priv max_recs: u64
+    priv limit: u64
 }
 /// One record held in memory: its 24-byte key as three big-endian words (`hi`, then `mid`, then
 /// `lo`), so keys compare as numbers and are read from bytes once, and where its payload is in
 /// the buffer (`off` bytes from the start, `len` bytes long).
 @derive(Copy)
-pub struct Rec { hi: u64, mid: u64, lo: u64, off: u32, len: u32 }
+priv struct Rec { hi: u64, mid: u64, lo: u64, off: u32, len: u32 }
 
 priv fn word(k: [u8; 24], at: u64) -> u64 {
     let v: u64 = 0
@@ -69,31 +70,42 @@ priv struct Head {
 /// run files behind; they are not recovered, and a new sorter with the same tag overwrites from
 /// `.run0` only when it spills.
 ///
-/// `max_bytes` limits buffered payload bytes and `max_recs` limits buffered records. Buffer
-/// offsets and payload lengths are stored as `u32`, converted without trapping. `max_bytes` is
-/// not capped to that: a buffer offset at or above 4 GiB wraps modulo 2^32, as does a payload
-/// length of 4 GiB or more, so runs can hold the wrong bytes or trap. A run record adds 24 bytes
-/// to the payload length in a `u32`. Keep `max_bytes` and every payload safely below 4 GiB.
+/// `max_bytes` limits buffered payload bytes and `max_recs` limits buffered records. Buffered
+/// record offsets and payload lengths are stored as `u32`, and a run record adds 24 bytes to the
+/// payload length in a `u32`. A record's offset plus payload length is therefore capped at
+/// 4294967295 - 24; `add` spills before that limit would be passed, even when `max_bytes` is
+/// larger. A single payload longer than that limit cannot be stored: `add` stops with a failure
+/// message naming bloody-sorter, the payload length and the limit.
 pub fn Sorter.new(dir: str, tag: str, max_bytes: u64, max_recs: u64) -> Sorter {
-    Sorter { dir: dir.clone(), tag: tag.clone(), buf: std.bytes.Bytes.new(), recs: [], runs: [], max_bytes, max_recs }
+    Sorter { dir: dir.clone(), tag: tag.clone(), buf: std.bytes.Bytes.new(), recs: [], runs: [], max_bytes, max_recs, limit: 4294967295 - 24 }
 }
 /// Makes room for input of about this size at once, within the limits: a buffer that grows copies itself, and
 /// holds the old and the new while it does. Pages that are never written cost nothing.
 pub fn Sorter.expect(mut s: Sorter, bytes: u64, recs: u64) {
-    s.buf = std.bytes.Bytes.with_capacity(if bytes < s.max_bytes { bytes } else { s.max_bytes })
+    let cap = if bytes < s.max_bytes { bytes } else { s.max_bytes }
+    s.buf = std.bytes.Bytes.with_capacity(if cap < s.limit { cap } else { s.limit })
     s.recs = Vec.with_capacity(if recs < s.max_recs { recs } else { s.max_recs })
 }
 /// Adds one record.
 ///
 /// The key is compared as 24 unsigned bytes: the first 16 are its identity and the last 8 decide
 /// which record wins among the same identity. Before adding, if at least one record is buffered
-/// and either the buffer holds `max_recs` records or adding this payload would push buffered
-/// payload bytes over `max_bytes`, the buffer is spilled first. One record is always accepted
-/// before the first spill, and a single payload larger than `max_bytes` is kept whole. Fails if a
-/// spill cannot create or write its run file. Offsets and payload lengths are stored as `u32`;
-/// see `Sorter.new` for the 4 GiB limit.
+/// and the buffer holds `max_recs` records, adding this payload would push buffered payload bytes
+/// over `max_bytes`, or its offset plus payload length would pass the offset limit described in
+/// `Sorter.new`, the buffer is spilled first. One record is always accepted before the first
+/// spill, and a single payload larger than `max_bytes` is kept whole if it fits the offset limit.
+/// A payload longer than the offset limit is not stored: it stops with a failure message naming
+/// bloody-sorter, the payload length and the limit. Fails if a spill cannot create or write its
+/// run file.
 pub fn Sorter.add(mut s: Sorter, key: [u8; 24], payload: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if s.recs.len() > 0 && (s.recs.len() >= s.max_recs || s.buf.len() + payload.len() > s.max_bytes) {
+    if payload.len() > s.limit {
+        fail std.sys.IoError {
+            kind: std.sys.IoKind.Invalid,
+            path: "bloody-sorter: payload length ${payload.len()} exceeds the limit ${s.limit}",
+        }
+    }
+    let end = s.buf.len() + payload.len()
+    if s.recs.len() > 0 && (s.recs.len() >= s.max_recs || end > s.max_bytes || end > s.limit) {
         spill(mut s)?
     }
     s.recs.push(Rec { hi: word(key, 0), mid: word(key, 8), lo: word(key, 16), off: s.buf.len().to_u32(), len: payload.len().to_u32() })
