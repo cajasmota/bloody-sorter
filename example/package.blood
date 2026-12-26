@@ -1,0 +1,5 @@
+Package {
+    name: "bloody-sorter-example"
+    entry: "bloody.sorter.example.main"
+    deps: [Dep { name: "bloody_sorter", source: .Path { path: ".." } }]
+}
