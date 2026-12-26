@@ -2,6 +2,12 @@
 
 External merge sort for 24-byte keys and byte payloads, written in Blood 0.0.23 with no C. Records are buffered in memory; when the buffer fills, sorted runs are written to a folder, and a final merge returns the records in key order. The repository's `example/` package runs the example below; `tools/check.sh` checks and tests the library, builds the example, runs it, and compares its output with `example/expected.txt`.
 
+## Take it from GitHub
+
+```text
+blood pkg add https://github.com/cajasmota/bloody-sorter.git --name=bloody_sorter --rev=COMMIT --caps Fs
+```
+
 ## Key rules
 
 Each record is a 24-byte key plus a payload of raw bytes. Keys are compared as unsigned bytes from first to last.
@@ -65,7 +71,7 @@ Create `package.blood`:
 ```blood
 Package {
     name: "bloody-sorter-example"
-    entry: "bloody.sorter.example.main"
+    entry: "bloody_sorter.example.main"
     deps: [Dep { name: "bloody_sorter", source: .Path { path: "bloody-sorter" } }]
 }
 ```
@@ -73,7 +79,7 @@ Package {
 Create `main.blood`:
 
 ```blood
-namespace bloody.sorter.example
+namespace bloody_sorter.example
 
 /// Builds a 24-byte key from a 16-byte identity and a big-endian arrival number.
 priv fn key_of(id: str, arrival: u64) -> [u8; 24] {
@@ -87,7 +93,7 @@ priv fn key_of(id: str, arrival: u64) -> [u8; 24] {
 }
 
 /// Feeds five records in arrival order, keeping the sorter usable if an add fails.
-priv fn add_records(mut s: bloody.sorter.Sorter) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn add_records(mut s: bloody_sorter.Sorter) needs { std.sys.Fs } fails { std.sys.IoError } {
     s.add(key_of("account-00000001", 0), std.bytes.of_str("first writer"))?
     s.add(key_of("account-00000003", 1), std.bytes.of_str("charlie"))?
     s.add(key_of("account-00000002", 2), std.bytes.of_str("bravo"))?
@@ -101,9 +107,9 @@ pub fn main() fails { std.sys.IoError } {
         let tmp = std.test.TempDir.with_prefix("bloody-sorter-example")?
         defer std.test.TempDir.close(move tmp)?
         let dir = std.test.TempDir.path(tmp)
-        let s = bloody.sorter.Sorter.new(dir, "example", 32, 100)
+        let s = bloody_sorter.Sorter.new(dir, "example", 32, 100)
         let fed = try add_records(mut s)
-        let dropped = bloody.sorter.Sorter.merge<std.sys.IoError>(s, { _key, payload =>
+        let dropped = bloody_sorter.Sorter.merge<std.sys.IoError>(s, { _key, payload =>
             std.sys.Stdio.write_out(payload)?
             std.sys.Stdio.write_out(b"\n")?
         })?
@@ -115,7 +121,7 @@ pub fn main() fails { std.sys.IoError } {
 ```
 
 ```sh
-blood build bloody.sorter.example.main -o example-bin
+blood build bloody_sorter.example.main -o example-bin
 ./example-bin
 ```
 

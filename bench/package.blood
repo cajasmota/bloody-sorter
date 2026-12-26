@@ -1,5 +1,5 @@
 Package {
     name: "bloody-sorter-bench"
-    entry: "bloody.sorter.bench.main"
+    entry: "bloody_sorter.bench.main"
     deps: [Dep { name: "bloody_sorter", source: .Path { path: ".." } }]
 }

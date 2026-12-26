@@ -9,5 +9,5 @@ $BLOOD test 2>&1 | tail -1
 
 cleanup() { rm -f example-bin; }
 trap cleanup EXIT
-$BLOOD build bloody.sorter.example.main -o example-bin
+$BLOOD build bloody_sorter.example.main -o example-bin
 diff -u example/expected.txt <(./example-bin)

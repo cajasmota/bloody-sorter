@@ -1,7 +1,7 @@
 /// External merge sort in a fixed memory buffer, with sorted run files on disk.
 /// Duplicates: records with the same first `identity` key bytes (16 by default); `merge` keeps the smallest full key of each.
 /// Keys compare as unsigned bytes, so a big-endian arrival number in bytes 16..24 makes the first arrival win.
-namespace bloody.sorter
+namespace bloody_sorter
 
 /// One external sort: `Sorter.new`, then `add` for each record, then `merge`.
 pub linear struct Sorter {

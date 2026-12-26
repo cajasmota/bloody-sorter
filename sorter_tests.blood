@@ -1,4 +1,4 @@
-namespace bloody.sorter
+namespace bloody_sorter
 
 priv struct Item { key: [u8; 24], pay: Vec<u8> }
 
